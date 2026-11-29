@@ -479,7 +479,7 @@ private final class HermesTestHost: @unchecked Sendable {
   private struct State {
     var isOpen = true
     var isPaused = false
-    var callbacks: [CallbackBlock] = []
+    var callbacks: [HostTask] = []
   }
   private let state = Mutex(State())
 
@@ -499,19 +499,19 @@ private final class HermesTestHost: @unchecked Sendable {
 
   var queuedCount: Int { state.withLock { $0.callbacks.count } }
 
-  func enqueue(_ callback: @escaping @convention(block) () -> Void) {
+  func enqueue(_ task: HostTask) {
     state.withLock { state in
-      if state.isOpen { state.callbacks.append(CallbackBlock(callback)) }
+      if state.isOpen { state.callbacks.append(task) }
     }
     DispatchQueue.main.async { self.drain() }
   }
 
   private func drain() {
-    while let callback = state.withLock({ state -> CallbackBlock? in
+    while let callback = state.withLock({ state -> HostTask? in
       guard state.isOpen, !state.isPaused, !state.callbacks.isEmpty else { return nil }
       return state.callbacks.removeFirst()
     }) {
-      callback.value?()
+      callback.run()
       drainMicrotasks()
     }
   }
@@ -524,18 +524,25 @@ private final class HermesTestHost: @unchecked Sendable {
   }
 }
 
-private final class CallbackBlock: @unchecked Sendable {
-  var value: (@convention(block) () -> Void)?
-  init(_ value: @escaping @convention(block) () -> Void) {
-    self.value = value
+/// A task that the runtime handed to the host. It releases the task when it is dropped, also when it
+/// never ran.
+private final class HostTask: @unchecked Sendable {
+  private let task: UnsafeMutableRawPointer
+  private let taskFn: @convention(c) (UnsafeMutableRawPointer, Int32) -> Void
+  init(_ task: UnsafeMutableRawPointer, _ taskFn: @convention(c) (UnsafeMutableRawPointer, Int32) -> Void) {
+    self.task = task
+    self.taskFn = taskFn
   }
-  deinit { value = nil }
+  func run() { taskFn(task, 0) }
+  deinit { taskFn(task, 2) }
 }
 
-private typealias ScheduleFunction = @convention(c) (UnsafeMutableRawPointer, Int32, @escaping @convention(block) () -> Void) -> Void
-private let dispatchToMain: ScheduleFunction = { handle, _, callback in
+private typealias ScheduleFunction = @convention(c) (
+  UnsafeMutableRawPointer, Int32, UnsafeMutableRawPointer, @convention(c) (UnsafeMutableRawPointer, Int32) -> Void
+) -> Void
+private let dispatchToMain: ScheduleFunction = { handle, _, task, taskFn in
   let host = Unmanaged<HermesTestHost>.fromOpaque(handle).takeUnretainedValue()
-  host.enqueue(callback)
+  host.enqueue(HostTask(task, taskFn))
 }
 
 /// Owns real Hermes + ExpoRuntime and a serial host scheduler. The injected backend
@@ -558,7 +565,7 @@ private final class BridgeFixture {
     Self.processHosts.append(host)
     hosts.append(host)
     host.owner.withUnsafePointee { pointer in
-      context.setRuntime(pointer, scheduler: Unmanaged.passUnretained(host).toOpaque(), dispatch: unsafeBitCast(dispatchToMain, to: UnsafeRawPointer.self))
+      context.setRuntime(pointer, scheduler: Unmanaged.passUnretained(host).toOpaque(), dispatchTask: unsafeBitCast(dispatchToMain, to: UnsafeRawPointer.self))
     }
   }
 
